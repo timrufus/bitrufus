@@ -254,6 +254,25 @@ final class AppStore: ObservableObject {
         torrents.first(where: { $0.id == id })?.needsFileSelection = false
     }
 
+    // Changes which files an already-started torrent downloads (e.g. the next episode).
+    // The engine re-adds the torrent under the same id and re-checks the data on disk,
+    // so the row shows Initializing briefly and then continues downloading.
+    func changeFileSelection(id: UInt64, selectedIndexes: [UInt32]) async throws {
+        guard let engine else { throw EngineError.Backend(reason: "engine not initialized") }
+        do {
+            try await engine.reselectFiles(id: id, selectedIndexes: selectedIndexes)
+        } catch {
+            // If the re-add failed after the engine dropped the torrent, drop the row too
+            // (the downloaded files stay on disk).
+            if (try? engine.torrentInfo(id: id)) == nil {
+                cancelMetadataPoll(for: id)
+                torrents.removeAll { $0.id == id }
+                torrentStore.remove(id: id)
+            }
+            throw error
+        }
+    }
+
     // Pulls the user-facing name out of a magnet's dn= parameter, percent-decoded.
     private static func magnetDisplayName(_ uri: String) -> String? {
         guard let comps = URLComponents(string: uri),

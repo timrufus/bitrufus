@@ -29,6 +29,10 @@ const MAGNET_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 // called during that window.
 const INIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+// How long reselect_files' background cleanup waits for the post-re-add hash check
+// before giving up on removing the stubs of unselected files (cosmetic cleanup only).
+const RECHECK_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
+
 // Session-wide fallback trackers, merged by librqbit into peer discovery for every
 // non-private torrent (private torrents keep only their own tracker). Deliberately
 // UDP-only: librqbit's HTTP announces are rejected by some trackers because its
@@ -243,7 +247,7 @@ impl Engine {
 
         // For paused magnet-only adds, metadata (name, size) may not be resolved yet;
         // fall back to the dn= display name captured above.
-        self.register_added_handle(response, dn)
+        self.register_added_handle(response, dn, None)
     }
 
     pub async fn add_torrent_file(&self, bytes: Vec<u8>) -> Result<TorrentInfo, EngineError> {
@@ -283,7 +287,7 @@ impl Engine {
                 reason: e.to_string(),
             })?;
         // .torrent files embed the full info dict, so no fallback name is needed.
-        self.register_added_handle(response, None)
+        self.register_added_handle(response, None, None)
     }
 
     pub async fn set_file_selection(
@@ -326,12 +330,144 @@ impl Engine {
 
         // Remove files that are no longer selected so they don't linger on disk as
         // pre-allocated stubs created during librqbit's initialization phase.
-        self.delete_non_selected_files(&handle, &only_files, add_time)
+        Self::delete_non_selected_files(&self.download_dir, &handle, &only_files, add_time)
             .await;
 
         // Unpause unconditionally; if a concurrent set_file_selection call already
         // unpaused the torrent the "already live" error is benign — selection was applied.
         self.unpause_idempotent(&handle).await
+    }
+
+    // Changes the file selection of a torrent that has already been started — e.g. to
+    // fetch another episode of a series later. Unlike set_file_selection (first selection
+    // of a freshly added, paused torrent) this cannot call update_only_files in place:
+    // delete_non_selected_files has unlinked the stubs of the previously unselected files
+    // while librqbit still holds their descriptors open, so data for a newly selected file
+    // would be written to an unlinked inode and vanish. Instead the torrent is dropped
+    // from the session (downloaded data stays on disk) and re-added with the new
+    // selection: librqbit reopens/recreates every file and re-hashes existing data, so
+    // finished files are kept and only the missing pieces are fetched. The librqbit
+    // session ID and the engine ID are both preserved, and the torrent starts right away.
+    pub async fn reselect_files(
+        &self,
+        id: u64,
+        selected_indexes: Vec<u32>,
+    ) -> Result<(), EngineError> {
+        if selected_indexes.is_empty() {
+            return Ok(());
+        }
+
+        let handle = {
+            let inner = self.inner.lock().expect("inner lock poisoned");
+            inner
+                .handles
+                .get(&id)
+                .cloned()
+                .ok_or(EngineError::NotFound { id })?
+        };
+
+        let only_files: HashSet<usize> = selected_indexes.into_iter().map(|i| i as usize).collect();
+        if handle
+            .only_files()
+            .is_some_and(|cur| cur.into_iter().collect::<HashSet<_>>() == only_files)
+        {
+            return Ok(());
+        }
+
+        let (torrent_bytes, file_count, nameless) = handle
+            .with_metadata(|meta| {
+                (
+                    meta.torrent_bytes.clone(),
+                    meta.file_infos.len(),
+                    meta.name.as_deref().is_none_or(str::is_empty),
+                )
+            })
+            .map_err(|e| EngineError::Backend {
+                reason: e.to_string(),
+            })?;
+        if only_files.iter().any(|&i| i >= file_count) {
+            return Err(EngineError::Backend {
+                reason: "file selection contains an invalid file index".to_string(),
+            });
+        }
+        // A multi-file torrent without a name in its info dict lives in a folder derived
+        // from the magnet's dn=, which a re-add from torrent bytes cannot reproduce — it
+        // would land in a different folder and lose track of the downloaded data.
+        if file_count >= 2 && nameless {
+            return Err(EngineError::Backend {
+                reason: "this torrent has no name in its metadata, so its file selection can't be changed after the download has started".to_string(),
+            });
+        }
+
+        let session_id = handle.id();
+        let name = handle.name();
+        let trackers: Vec<String> = handle
+            .shared()
+            .trackers
+            .iter()
+            .map(|u| u.to_string())
+            .collect();
+        let listen_port = self.session.tcp_listen_port().unwrap_or(6881);
+        let initial_peers =
+            crate::announce::gather_initial_peers(&trackers, handle.info_hash().0, listen_port)
+                .await;
+        drop(handle);
+
+        self.remove(id, false).await?;
+
+        let mut only_files_sorted: Vec<usize> = only_files.iter().copied().collect();
+        only_files_sorted.sort_unstable();
+        let response = self
+            .session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent_bytes),
+                Some(AddTorrentOptions {
+                    overwrite: true,
+                    only_files: Some(only_files_sorted),
+                    // Keep the session ID so the engine ID (session ID + 1 after a
+                    // restart) stays stable too.
+                    preferred_id: Some(session_id),
+                    trackers: Some(trackers),
+                    initial_peers: (!initial_peers.is_empty()).then_some(initial_peers),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|e| EngineError::Backend {
+                reason: format!("the torrent was removed but could not be re-added: {e:#}"),
+            })?;
+        self.register_added_handle(response, name, Some(id))?;
+
+        // The re-add recreated a 0-byte stub for every unselected file. Remove them once
+        // the hash check has finished — only then is per-file progress known, which is
+        // what keeps already-downloaded (now unselected) files from being touched.
+        let (handle, add_time) = {
+            let inner = self.inner.lock().expect("inner lock poisoned");
+            (
+                inner.handles.get(&id).cloned(),
+                inner.add_times.get(&id).copied(),
+            )
+        };
+        if let Some(handle) = handle {
+            let download_dir = self.download_dir.clone();
+            tokio::spawn(async move {
+                let deadline = std::time::Instant::now() + RECHECK_CLEANUP_TIMEOUT;
+                while matches!(handle.stats().state, TorrentStatsState::Initializing) {
+                    if std::time::Instant::now() >= deadline {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                if matches!(
+                    handle.stats().state,
+                    TorrentStatsState::Live | TorrentStatsState::Paused
+                ) {
+                    Self::delete_non_selected_files(&download_dir, &handle, &only_files, add_time)
+                        .await;
+                }
+            });
+        }
+        Ok(())
     }
 
     pub fn all_stats(&self) -> Vec<TorrentStats> {
@@ -579,6 +715,9 @@ impl Engine {
         &self,
         response: AddTorrentResponse,
         fallback_name: Option<String>,
+        // Engine ID to keep for the handle instead of allocating a fresh one; used by
+        // reselect_files, which re-adds a torrent that must stay under its existing ID.
+        reuse_id: Option<u64>,
     ) -> Result<TorrentInfo, EngineError> {
         let h = match response {
             AddTorrentResponse::Added(_, h) | AddTorrentResponse::AlreadyManaged(_, h) => h,
@@ -609,8 +748,11 @@ impl Engine {
             let id = if let Some(id) = existing {
                 id
             } else {
-                let id = inner.next_id;
-                inner.next_id += 1;
+                let id = reuse_id.unwrap_or_else(|| {
+                    let id = inner.next_id;
+                    inner.next_id += 1;
+                    id
+                });
                 inner.handles.insert(id, h.clone());
                 inner.add_times.insert(id, std::time::SystemTime::now());
                 id
@@ -675,7 +817,7 @@ impl Engine {
     // Mirrors librqbit's subfolder layout (get_default_subfolder_for_torrent).
     // Errors are never propagated — cleanup is best-effort.
     async fn delete_non_selected_files(
-        &self,
+        download_dir: &std::path::Path,
         handle: &TorrentHandle,
         selected: &HashSet<usize>,
         add_time: Option<std::time::SystemTime>,
@@ -702,9 +844,9 @@ impl Engine {
                         .filter(|c| matches!(c, std::path::Component::Normal(_)))
                         .collect();
                     if safe.as_os_str().is_empty() {
-                        self.download_dir.clone()
+                        download_dir.to_path_buf()
                     } else {
-                        self.download_dir.join(safe)
+                        download_dir.join(safe)
                     }
                 } else {
                     // Nameless multi-file: librqbit uses the stem of the largest file.
@@ -715,11 +857,11 @@ impl Engine {
                         .max_by_key(|fi| fi.len)
                         .and_then(|fi| fi.relative_filename.file_stem())
                         .map(PathBuf::from);
-                    stem.map(|s| self.download_dir.join(s))
-                        .unwrap_or_else(|| self.download_dir.clone())
+                    stem.map(|s| download_dir.join(s))
+                        .unwrap_or_else(|| download_dir.to_path_buf())
                 }
             } else {
-                self.download_dir.clone()
+                download_dir.to_path_buf()
             };
             meta.file_infos
                 .iter()
@@ -727,7 +869,9 @@ impl Engine {
                 .filter(|(i, fi)| {
                     !fi.attrs.padding
                         && !selected.contains(i)
-                        && file_progress.get(*i).copied().unwrap_or(0) == 0
+                        // A missing entry means progress is unknown (torrent not
+                        // Paused/Live), not zero — never treat that file as a stub.
+                        && file_progress.get(*i).copied() == Some(0)
                 })
                 .filter_map(|(_, fi)| {
                     // Strip traversal components from the torrent-relative path so a
@@ -1301,6 +1445,107 @@ mod tests {
             0,
             "fresh persistence dir must restore zero torrents"
         );
+    }
+
+    // Polls until the torrent has left Initializing (hash check done), then returns its stats.
+    async fn wait_checked(engine: &Engine, id: u64) -> TorrentStats {
+        for _ in 0..100 {
+            let stats = engine.all_stats().into_iter().find(|s| s.id == id);
+            match stats {
+                Some(s) if s.state != TorrentState::Initializing => return s,
+                _ => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        panic!("torrent {id} did not finish initializing");
+    }
+
+    // The "download episode 1 now, episode 2 later" flow, offline: episode 1 is already
+    // on disk, episode 2 has no data and no peers.
+    #[tokio::test]
+    async fn reselect_files_keeps_id_and_downloaded_data() {
+        const PIECE: usize = 16384;
+        let src = TempDir::new().unwrap();
+        let show = src.path().join("show");
+        std::fs::create_dir(&show).unwrap();
+        // Piece-aligned so ep1 is complete on its own (no piece shared with ep2).
+        let ep1_data: Vec<u8> = (0..2 * PIECE).map(|i| (i % 251) as u8).collect();
+        let ep2_data: Vec<u8> = (0..2 * PIECE).map(|i| (i % 241) as u8).collect();
+        std::fs::write(show.join("ep1.bin"), &ep1_data).unwrap();
+        std::fs::write(show.join("ep2.bin"), &ep2_data).unwrap();
+        let torrent = librqbit::create_torrent(
+            &show,
+            librqbit::CreateTorrentOptions {
+                name: Some("show"),
+                piece_length: Some(PIECE as u32),
+            },
+        )
+        .await
+        .unwrap()
+        .as_bytes()
+        .unwrap()
+        .to_vec();
+
+        let dl = TempDir::new().unwrap();
+        let ep1 = dl.path().join("show/ep1.bin");
+        let ep2 = dl.path().join("show/ep2.bin");
+        std::fs::create_dir(dl.path().join("show")).unwrap();
+        std::fs::write(&ep1, &ep1_data).unwrap();
+
+        let engine = make_test_engine(dl.path()).await;
+        let info = engine.add_torrent_file(torrent).await.unwrap();
+        let files = engine.torrent_files(info.id).unwrap();
+        let idx = |name: &str| files.iter().find(|f| f.path.ends_with(name)).unwrap().index;
+        let (i1, i2) = (idx("ep1.bin"), idx("ep2.bin"));
+
+        // Initial selection: episode 1 only. Its data is already there; ep2's stub is removed.
+        engine.set_file_selection(info.id, vec![i1]).await.unwrap();
+        assert!(!ep2.exists(), "unselected stub must be removed");
+        let session_id = engine.inner.lock().unwrap().handles[&info.id].id();
+
+        // Later: add episode 2.
+        engine.reselect_files(info.id, vec![i1, i2]).await.unwrap();
+        let stats = wait_checked(&engine, info.id).await;
+        assert_eq!(stats.state, TorrentState::Downloading, "ep2 is still missing");
+        assert_eq!(
+            stats.downloaded_bytes,
+            ep1_data.len() as u64,
+            "ep1 must survive the re-check"
+        );
+        assert_eq!(
+            engine.inner.lock().unwrap().handles[&info.id].id(),
+            session_id,
+            "librqbit session id must be preserved"
+        );
+        assert!(engine.torrent_files(info.id).unwrap().iter().all(|f| f.selected));
+        assert!(ep2.exists(), "ep2 must exist on disk again so its data has somewhere to land");
+
+        // Then drop episode 1 from the selection: its downloaded file must not be deleted
+        // by the stub cleanup.
+        engine.reselect_files(info.id, vec![i2]).await.unwrap();
+        wait_checked(&engine, info.id).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(std::fs::read(&ep1).unwrap(), ep1_data, "downloaded file must be kept");
+        let selected: Vec<u32> = engine
+            .torrent_files(info.id)
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.selected)
+            .map(|f| f.index)
+            .collect();
+        assert_eq!(selected, vec![i2]);
+
+        // And back to episode 1 only: ep2 has no data, so its stub is cleaned up again.
+        engine.reselect_files(info.id, vec![i1]).await.unwrap();
+        let stats = wait_checked(&engine, info.id).await;
+        assert_eq!(stats.state, TorrentState::Seeding);
+        for _ in 0..40 {
+            if !ep2.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!ep2.exists(), "stub of the unselected file must be removed after the re-check");
+        assert_eq!(std::fs::read(&ep1).unwrap(), ep1_data);
     }
 
     // Exercises the full file-listing and selection path against a live session.

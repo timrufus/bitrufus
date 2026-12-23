@@ -117,14 +117,26 @@ struct TorrentListView: View {
                     onConfirm: { selectedIndexes in
                         let id = item.vm.id
                         fileSelectionItem = nil
+                        // First selection of a new torrent vs. changing the files of one
+                        // that is already downloading (opened from the row's context menu).
+                        let isInitial = item.vm.needsFileSelection
                         Task {
-                            do { try await store.applyFileSelection(id: id, selectedIndexes: selectedIndexes) }
+                            do {
+                                if isInitial {
+                                    try await store.applyFileSelection(id: id, selectedIndexes: selectedIndexes)
+                                } else {
+                                    try await store.changeFileSelection(id: id, selectedIndexes: selectedIndexes)
+                                }
+                            }
                             catch { actionError = engineErrorMessage(error) }
                         }
                     },
                     onCancel: {
                         let id = item.vm.id
                         fileSelectionItem = nil
+                        // Cancel discards a torrent that was never started; for one that is
+                        // already downloading it only closes the sheet.
+                        guard item.vm.needsFileSelection else { return }
                         Task {
                             do { try await store.remove(id: id, deleteFiles: true) }
                             catch { actionError = engineErrorMessage(error) }
@@ -501,6 +513,10 @@ struct TorrentRow: View {
             } label: {
                 Label("Show in Finder", systemImage: "folder")
             }
+            Button(action: onChooseFiles) {
+                Label("Choose Files…", systemImage: "checklist")
+            }
+            .disabled(vm.info.totalBytes == 0)
             Divider()
             Button(role: .destructive) {
                 showRemoveDialog = true
