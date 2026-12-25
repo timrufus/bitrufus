@@ -330,8 +330,9 @@ impl Engine {
 
         // Remove files that are no longer selected so they don't linger on disk as
         // pre-allocated stubs created during librqbit's initialization phase.
-        Self::delete_non_selected_files(&self.download_dir, &handle, &only_files, add_time)
-            .await;
+        if let Some(folder) = Self::output_folder(&self.session, &handle) {
+            Self::delete_non_selected_files(&folder, &handle, &only_files, add_time).await;
+        }
 
         // Unpause unconditionally; if a concurrent set_file_selection call already
         // unpaused the torrent the "already live" error is benign — selection was applied.
@@ -374,14 +375,8 @@ impl Engine {
             return Ok(());
         }
 
-        let (torrent_bytes, file_count, nameless) = handle
-            .with_metadata(|meta| {
-                (
-                    meta.torrent_bytes.clone(),
-                    meta.file_infos.len(),
-                    meta.name.as_deref().is_none_or(str::is_empty),
-                )
-            })
+        let (torrent_bytes, file_count) = handle
+            .with_metadata(|meta| (meta.torrent_bytes.clone(), meta.file_infos.len()))
             .map_err(|e| EngineError::Backend {
                 reason: e.to_string(),
             })?;
@@ -390,14 +385,11 @@ impl Engine {
                 reason: "file selection contains an invalid file index".to_string(),
             });
         }
-        // A multi-file torrent without a name in its info dict lives in a folder derived
-        // from the magnet's dn=, which a re-add from torrent bytes cannot reproduce — it
-        // would land in a different folder and lose track of the downloaded data.
-        if file_count >= 2 && nameless {
-            return Err(EngineError::Backend {
-                reason: "this torrent has no name in its metadata, so its file selection can't be changed after the download has started".to_string(),
-            });
-        }
+        // Re-add into the folder the torrent already lives in, not the current download
+        // folder: the two differ when the download folder was changed after the add, and
+        // the re-check must find the data that is already on disk.
+        let output_folder =
+            Self::output_folder(&self.session, &handle).ok_or(EngineError::NotFound { id })?;
 
         let session_id = handle.id();
         let name = handle.name();
@@ -423,6 +415,7 @@ impl Engine {
                 AddTorrent::from_bytes(torrent_bytes),
                 Some(AddTorrentOptions {
                     overwrite: true,
+                    output_folder: Some(output_folder.to_string_lossy().into_owned()),
                     only_files: Some(only_files_sorted),
                     // Keep the session ID so the engine ID (session ID + 1 after a
                     // restart) stays stable too.
@@ -449,7 +442,6 @@ impl Engine {
             )
         };
         if let Some(handle) = handle {
-            let download_dir = self.download_dir.clone();
             tokio::spawn(async move {
                 let deadline = std::time::Instant::now() + RECHECK_CLEANUP_TIMEOUT;
                 while matches!(handle.stats().state, TorrentStatsState::Initializing) {
@@ -462,7 +454,7 @@ impl Engine {
                     handle.stats().state,
                     TorrentStatsState::Live | TorrentStatsState::Paused
                 ) {
-                    Self::delete_non_selected_files(&download_dir, &handle, &only_files, add_time)
+                    Self::delete_non_selected_files(&output_folder, &handle, &only_files, add_time)
                         .await;
                 }
             });
@@ -565,6 +557,58 @@ impl Engine {
             }
         }
         result
+    }
+
+    // Discards a torrent that was added but never started (the user cancelled the file
+    // selection). Unlike remove(id, true) this never deletes downloaded data: when a
+    // torrent is re-added over files that are already on disk, only the empty stubs the
+    // add itself created are removed, plus any folders that left empty.
+    pub async fn remove_unstarted(&self, id: u64) -> Result<(), EngineError> {
+        let (handle, add_time) = {
+            let inner = self.inner.lock().expect("inner lock poisoned");
+            let h = inner
+                .handles
+                .get(&id)
+                .cloned()
+                .ok_or(EngineError::NotFound { id })?;
+            (h, inner.add_times.get(&id).copied())
+        };
+        let output_folder = Self::output_folder(&self.session, &handle);
+        // Per-file progress (what tells a stub from real data) is known only after the
+        // initial hash check.
+        self.wait_until_left_initializing(&handle).await?;
+        let candidates = match &output_folder {
+            Some(folder) => Self::stub_candidates(folder, &handle, &HashSet::new()),
+            None => Vec::new(),
+        };
+        drop(handle);
+
+        self.remove(id, false).await?;
+
+        let removed = Self::remove_stubs(candidates, add_time).await;
+        if let Some(folder) = output_folder {
+            let download_dir = self.download_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                for path in removed {
+                    // Walk up from each removed stub; remove_dir only succeeds on an
+                    // empty directory. Never leave the torrent's folder, and never
+                    // remove the download folder itself (a single-file torrent's folder).
+                    let mut dir = path.parent();
+                    while let Some(d) = dir {
+                        if !d.starts_with(&folder) || d == download_dir {
+                            break;
+                        }
+                        if std::fs::remove_dir(d).is_err() {
+                            break;
+                        }
+                        dir = d.parent();
+                    }
+                }
+            })
+            .await
+            .ok();
+        }
+        Ok(())
     }
 
     pub fn list_torrents(&self) -> Vec<TorrentInfo> {
@@ -811,99 +855,93 @@ impl Engine {
         }
     }
 
-    // Deletes pre-allocated stub files for non-selected files after the initial file
-    // selection. Guards against destroying real data by checking per-file download
-    // progress, on-disk size, and mtime relative to when this add was initiated.
-    // Mirrors librqbit's subfolder layout (get_default_subfolder_for_torrent).
+    // The folder a torrent's files live in. librqbit fixes it when the torrent is added
+    // (for a multi-file torrent it already includes the per-torrent subfolder) and
+    // persists it per torrent, so it can differ from the current download_dir when the
+    // user changed the download folder later. None if the torrent left the session.
+    fn output_folder(session: &Arc<Session>, handle: &TorrentHandle) -> Option<PathBuf> {
+        librqbit::api::Api::new(session.clone(), None)
+            .api_torrent_details(librqbit::api::TorrentIdOrHash::Id(handle.id()))
+            .ok()
+            .map(|d| PathBuf::from(d.output_folder))
+    }
+
+    // Lists (path, declared length) of the non-selected files that have no verified data
+    // — the candidates for stub removal. Call only once the torrent has left
+    // Initializing: per-file progress is unknown before that, and a file with unknown
+    // progress is never listed.
+    fn stub_candidates(
+        output_folder: &std::path::Path,
+        handle: &TorrentHandle,
+        selected: &HashSet<usize>,
+    ) -> Vec<(PathBuf, u64)> {
+        // file_progress[i] is the number of bytes verified for file i; 0 means the
+        // file contains only pre-allocated space, not real torrent data.
+        let file_progress = handle.stats().file_progress;
+        handle
+            .with_metadata(|meta| {
+                meta.file_infos
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, fi)| {
+                        !fi.attrs.padding
+                            && !selected.contains(i)
+                            // A missing entry means progress is unknown (torrent not
+                            // Paused/Live), not zero — never treat that file as a stub.
+                            && file_progress.get(*i).copied() == Some(0)
+                    })
+                    .filter_map(|(_, fi)| {
+                        // Strip traversal components from the torrent-relative path so a
+                        // crafted file entry cannot escape the output folder.
+                        let safe_rel: PathBuf = fi
+                            .relative_filename
+                            .components()
+                            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+                            .collect();
+                        if safe_rel.as_os_str().is_empty() {
+                            None
+                        } else {
+                            Some((output_folder.join(safe_rel), fi.len))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    }
+
+    // Deletes the candidates that really are stubs (see is_deletable_stub: on-disk size
+    // and mtime guard against destroying real data) and returns the paths it removed.
     // Errors are never propagated — cleanup is best-effort.
+    async fn remove_stubs(
+        candidates: Vec<(PathBuf, u64)>,
+        add_time: Option<std::time::SystemTime>,
+    ) -> Vec<PathBuf> {
+        tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .filter(|(path, expected_len)| {
+                    std::fs::metadata(path)
+                        .map(|m| is_deletable_stub(&m, *expected_len, add_time))
+                        .unwrap_or(false)
+                        && std::fs::remove_file(path).is_ok()
+                })
+                .map(|(path, _)| path)
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    // Removes the stubs librqbit created for non-selected files so they don't linger on
+    // disk as empty files.
     async fn delete_non_selected_files(
-        download_dir: &std::path::Path,
+        output_folder: &std::path::Path,
         handle: &TorrentHandle,
         selected: &HashSet<usize>,
         add_time: Option<std::time::SystemTime>,
     ) {
-        // file_progress[i] is the number of bytes verified for file i; 0 means the
-        // file contains only pre-allocated space, not real torrent data.
-        let file_progress = handle.stats().file_progress;
-
-        let torrent_name = handle.name();
-        // Collect (path, expected_size) pairs so we can verify on-disk size before
-        // deleting. This guards against removing pre-existing files that happen to
-        // share a name with an unselected torrent file: a file whose size differs from
-        // the torrent-declared length is not a stub we created.
-        let paths: Vec<(PathBuf, u64)> = match handle.with_metadata(|meta| {
-            let file_count = meta.file_infos.len();
-            // Replicate librqbit's get_default_subfolder_for_torrent logic:
-            // multi-file torrents are placed in a named subdirectory.
-            let base = if file_count >= 2 {
-                if let Some(name) = &torrent_name {
-                    // Strip traversal components (e.g. "../..") from the torrent-supplied
-                    // name before using it as a directory component.
-                    let safe: PathBuf = std::path::Path::new(name.as_str())
-                        .components()
-                        .filter(|c| matches!(c, std::path::Component::Normal(_)))
-                        .collect();
-                    if safe.as_os_str().is_empty() {
-                        download_dir.to_path_buf()
-                    } else {
-                        download_dir.join(safe)
-                    }
-                } else {
-                    // Nameless multi-file: librqbit uses the stem of the largest file.
-                    let stem = meta
-                        .file_infos
-                        .iter()
-                        .filter(|fi| !fi.attrs.padding)
-                        .max_by_key(|fi| fi.len)
-                        .and_then(|fi| fi.relative_filename.file_stem())
-                        .map(PathBuf::from);
-                    stem.map(|s| download_dir.join(s))
-                        .unwrap_or_else(|| download_dir.to_path_buf())
-                }
-            } else {
-                download_dir.to_path_buf()
-            };
-            meta.file_infos
-                .iter()
-                .enumerate()
-                .filter(|(i, fi)| {
-                    !fi.attrs.padding
-                        && !selected.contains(i)
-                        // A missing entry means progress is unknown (torrent not
-                        // Paused/Live), not zero — never treat that file as a stub.
-                        && file_progress.get(*i).copied() == Some(0)
-                })
-                .filter_map(|(_, fi)| {
-                    // Strip traversal components from the torrent-relative path so a
-                    // crafted file entry cannot escape the download directory.
-                    let safe_rel: PathBuf = fi
-                        .relative_filename
-                        .components()
-                        .filter(|c| matches!(c, std::path::Component::Normal(_)))
-                        .collect();
-                    if safe_rel.as_os_str().is_empty() {
-                        None
-                    } else {
-                        Some((base.join(safe_rel), fi.len))
-                    }
-                })
-                .collect::<Vec<_>>()
-        }) {
-            Ok(v) => v,
-            Err(_) => return,
-        };
-        tokio::task::spawn_blocking(move || {
-            for (path, expected_len) in paths {
-                let is_stub = std::fs::metadata(&path)
-                    .map(|m| is_deletable_stub(&m, expected_len, add_time))
-                    .unwrap_or(false);
-                if is_stub {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        })
-        .await
-        .ok();
+        let candidates = Self::stub_candidates(output_folder, handle, selected);
+        Self::remove_stubs(candidates, add_time).await;
     }
 }
 
@@ -1546,6 +1584,117 @@ mod tests {
         }
         assert!(!ep2.exists(), "stub of the unselected file must be removed after the re-check");
         assert_eq!(std::fs::read(&ep1).unwrap(), ep1_data);
+    }
+
+    // Builds a two-episode "show" torrent with piece-aligned files (no shared piece).
+    async fn show_torrent() -> (Vec<u8>, Vec<u8>) {
+        const PIECE: usize = 16384;
+        let src = TempDir::new().unwrap();
+        let show = src.path().join("show");
+        std::fs::create_dir(&show).unwrap();
+        let ep1: Vec<u8> = (0..2 * PIECE).map(|i| (i % 251) as u8).collect();
+        let ep2: Vec<u8> = (0..2 * PIECE).map(|i| (i % 241) as u8).collect();
+        std::fs::write(show.join("ep1.bin"), &ep1).unwrap();
+        std::fs::write(show.join("ep2.bin"), &ep2).unwrap();
+        let torrent = librqbit::create_torrent(
+            &show,
+            librqbit::CreateTorrentOptions {
+                name: Some("show"),
+                piece_length: Some(PIECE as u32),
+            },
+        )
+        .await
+        .unwrap()
+        .as_bytes()
+        .unwrap()
+        .to_vec();
+        (torrent, ep1)
+    }
+
+    // A torrent added before the download folder was changed keeps living in its old
+    // folder; changing its selection must not move it to the current download folder.
+    #[tokio::test]
+    async fn reselect_files_stays_in_the_torrents_own_folder() {
+        let (torrent, ep1_data) = show_torrent().await;
+        let current = TempDir::new().unwrap();
+        let old = TempDir::new().unwrap();
+        let old_show = old.path().join("show");
+        std::fs::create_dir(&old_show).unwrap();
+        std::fs::write(old_show.join("ep1.bin"), &ep1_data).unwrap();
+
+        let engine = make_test_engine(current.path()).await;
+        let response = engine
+            .session
+            .add_torrent(
+                AddTorrent::from_bytes(torrent),
+                Some(AddTorrentOptions {
+                    paused: true,
+                    overwrite: true,
+                    output_folder: Some(old_show.to_string_lossy().into_owned()),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        let info = engine.register_added_handle(response, None, None).unwrap();
+        let files = engine.torrent_files(info.id).unwrap();
+        let idx = |name: &str| files.iter().find(|f| f.path.ends_with(name)).unwrap().index;
+        let (i1, i2) = (idx("ep1.bin"), idx("ep2.bin"));
+
+        engine.set_file_selection(info.id, vec![i1]).await.unwrap();
+        assert!(!old_show.join("ep2.bin").exists(), "stub removed from the torrent's folder");
+
+        engine.reselect_files(info.id, vec![i1, i2]).await.unwrap();
+        let stats = wait_checked(&engine, info.id).await;
+        assert_eq!(stats.downloaded_bytes, ep1_data.len() as u64, "existing data found");
+        assert!(old_show.join("ep2.bin").exists());
+        assert!(
+            !current.path().join("show").exists(),
+            "nothing may be created in the current download folder"
+        );
+    }
+
+    // Cancelling the file selection of a torrent re-added over existing data must keep
+    // that data and remove only the stubs the add created.
+    #[tokio::test]
+    async fn remove_unstarted_keeps_downloaded_data() {
+        let (torrent, ep1_data) = show_torrent().await;
+        let dl = TempDir::new().unwrap();
+        let show = dl.path().join("show");
+        std::fs::create_dir(&show).unwrap();
+        std::fs::write(show.join("ep1.bin"), &ep1_data).unwrap();
+
+        let engine = make_test_engine(dl.path()).await;
+        let info = engine.add_torrent_file(torrent).await.unwrap();
+        engine.remove_unstarted(info.id).await.unwrap();
+
+        assert!(matches!(
+            engine.torrent_info(info.id),
+            Err(EngineError::NotFound { .. })
+        ));
+        assert_eq!(std::fs::read(show.join("ep1.bin")).unwrap(), ep1_data);
+        assert!(!show.join("ep2.bin").exists(), "stub created by the add must be removed");
+    }
+
+    // With nothing on disk, cancelling leaves no trace — but never removes the download
+    // folder itself.
+    #[tokio::test]
+    async fn remove_unstarted_cleans_up_a_fresh_add() {
+        let (torrent, _) = show_torrent().await;
+        let dl = TempDir::new().unwrap();
+        let engine = make_test_engine(dl.path()).await;
+        let info = engine.add_torrent_file(torrent).await.unwrap();
+        assert!(dl.path().join("show").exists());
+
+        engine.remove_unstarted(info.id).await.unwrap();
+        assert!(!dl.path().join("show").exists(), "empty torrent folder must be removed");
+        assert!(dl.path().exists());
+
+        // Single-file torrent: its folder is the download folder, which must survive.
+        let info = engine.add_torrent_file(minimal_torrent_bytes()).await.unwrap();
+        engine.remove_unstarted(info.id).await.unwrap();
+        assert!(!dl.path().join("test.txt").exists());
+        assert!(dl.path().exists());
     }
 
     // Exercises the full file-listing and selection path against a live session.

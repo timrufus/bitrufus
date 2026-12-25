@@ -138,7 +138,7 @@ struct TorrentListView: View {
                         // already downloading it only closes the sheet.
                         guard item.vm.needsFileSelection else { return }
                         Task {
-                            do { try await store.remove(id: id, deleteFiles: true) }
+                            do { try await store.cancelAdd(id: id) }
                             catch { actionError = engineErrorMessage(error) }
                         }
                     }

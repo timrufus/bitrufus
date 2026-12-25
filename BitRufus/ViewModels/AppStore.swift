@@ -188,7 +188,7 @@ final class AppStore: ObservableObject {
                 // before this resolution completed — in that case leave the live torrent alone.
                 if pending.cancelled {
                     if !torrents.contains(where: { $0.id == info.id }) {
-                        try? await engine.remove(id: info.id, deleteFiles: true)
+                        try? await engine.removeUnstarted(id: info.id)
                     }
                     return
                 }
@@ -369,6 +369,17 @@ final class AppStore: ObservableObject {
     func remove(id: UInt64, deleteFiles: Bool) async throws {
         guard let engine else { throw EngineError.Backend(reason: "engine not initialized") }
         try await engine.remove(id: id, deleteFiles: deleteFiles)
+        cancelMetadataPoll(for: id)
+        torrents.removeAll { $0.id == id }
+        torrentStore.remove(id: id)
+    }
+
+    // Discards a torrent whose file selection was cancelled before it ever started.
+    // Never deletes downloaded data (the torrent may have been re-added over existing
+    // files) — only the empty stubs the add created.
+    func cancelAdd(id: UInt64) async throws {
+        guard let engine else { throw EngineError.Backend(reason: "engine not initialized") }
+        try await engine.removeUnstarted(id: id)
         cancelMetadataPoll(for: id)
         torrents.removeAll { $0.id == id }
         torrentStore.remove(id: id)
