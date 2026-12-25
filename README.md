@@ -109,7 +109,7 @@ After a successful build and launch:
 
 ## Download Location
 
-By default, files are saved to `~/Downloads/TorrentApp/`. You can change this in **BitRufus → Settings…** (⌘,) — the folder picker lets you choose any directory.
+By default, files are saved to `~/Downloads/BitRufusTorrent/`. You can change this in **BitRufus → Settings…** (⌘,) — the folder picker lets you choose any directory.
 
 Torrent session state (survives restarts) is stored separately in `~/Library/Application Support/com.BitRufus.BitRufus/`.
 
