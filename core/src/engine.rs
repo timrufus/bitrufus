@@ -29,8 +29,8 @@ const MAGNET_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 // called during that window.
 const INIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-// How long reselect_files' background cleanup waits for the post-re-add hash check
-// before giving up on removing the stubs of unselected files (cosmetic cleanup only).
+// How long spawn_stub_cleanup waits for a torrent's hash check before giving up on
+// removing the stubs of unselected files (cosmetic cleanup only).
 const RECHECK_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
 
 // Session-wide fallback trackers, merged by librqbit into peer discovery for every
@@ -169,6 +169,8 @@ impl Engine {
                 }
             }
         }
+
+        Self::cleanup_restored_stubs(&session, &restored);
 
         let map: HashMap<u64, TorrentHandle> = restored
             .into_iter()
@@ -431,22 +433,7 @@ impl Engine {
             )
         };
         if let Some(handle) = handle {
-            tokio::spawn(async move {
-                let deadline = std::time::Instant::now() + RECHECK_CLEANUP_TIMEOUT;
-                while matches!(handle.stats().state, TorrentStatsState::Initializing) {
-                    if std::time::Instant::now() >= deadline {
-                        return;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                }
-                if matches!(
-                    handle.stats().state,
-                    TorrentStatsState::Live | TorrentStatsState::Paused
-                ) {
-                    Self::delete_non_selected_files(&output_folder, &handle, &only_files, add_time)
-                        .await;
-                }
-            });
+            Self::spawn_stub_cleanup(output_folder, handle, only_files, add_time);
         }
         Ok(())
     }
@@ -849,6 +836,55 @@ impl Engine {
             .api_torrent_details(librqbit::api::TorrentIdOrHash::Id(handle.id()))
             .ok()
             .map(|d| PathBuf::from(d.output_folder))
+    }
+
+    // Restoring a session makes librqbit recreate an empty stub for every file, including
+    // the ones the user never selected; clear those again once each torrent's check
+    // completes. Call right after the restore: the stubs were just created, so "now" is
+    // the mtime bound is_deletable_stub checks against.
+    fn cleanup_restored_stubs(session: &Arc<Session>, restored: &[(usize, TorrentHandle)]) {
+        let restored_at = std::time::SystemTime::now();
+        for (_, h) in restored {
+            if let (Some(selected), Some(folder)) =
+                (h.only_files(), Self::output_folder(session, h))
+            {
+                Self::spawn_stub_cleanup(
+                    folder,
+                    h.clone(),
+                    selected.into_iter().collect(),
+                    Some(restored_at),
+                );
+            }
+        }
+    }
+
+    // Removes the stubs of non-selected files in the background once the torrent's hash
+    // check has finished — only then is per-file progress known, which is what keeps
+    // downloaded (but currently unselected) files from being touched. Used wherever
+    // librqbit (re)creates a stub for every file while a selection is already in place:
+    // after reselect_files' re-add and after a session restore.
+    fn spawn_stub_cleanup(
+        output_folder: PathBuf,
+        handle: TorrentHandle,
+        selected: HashSet<usize>,
+        add_time: Option<std::time::SystemTime>,
+    ) {
+        tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + RECHECK_CLEANUP_TIMEOUT;
+            while matches!(handle.stats().state, TorrentStatsState::Initializing) {
+                if std::time::Instant::now() >= deadline {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            if matches!(
+                handle.stats().state,
+                TorrentStatsState::Live | TorrentStatsState::Paused
+            ) {
+                Self::delete_non_selected_files(&output_folder, &handle, &selected, add_time)
+                    .await;
+            }
+        });
     }
 
     // Lists (path, declared length) of the non-selected files that have no verified data
@@ -1464,6 +1500,68 @@ mod tests {
             0,
             "fresh persistence dir must restore zero torrents"
         );
+    }
+
+    // After a restart librqbit recreates a stub for every file; the ones outside the
+    // selection must be cleared again, without touching downloaded data.
+    #[tokio::test]
+    async fn restored_session_stubs_are_cleaned_up() {
+        let (torrent, ep1_data) = show_torrent().await;
+        let dir = TempDir::new().unwrap();
+        let show = dir.path().join("show");
+        std::fs::create_dir(&show).unwrap();
+        std::fs::write(show.join("ep1.bin"), &ep1_data).unwrap();
+        let opts = || SessionOptions {
+            disable_dht: true,
+            disable_dht_persistence: true,
+            persistence: Some(SessionPersistenceConfig::Json {
+                folder: Some(dir.path().join("session")),
+            }),
+            ..Default::default()
+        };
+
+        // First launch: add with only ep1 selected, then shut down.
+        {
+            let session = Session::new_with_opts(dir.path().to_owned(), opts())
+                .await
+                .unwrap();
+            let handle = session
+                .add_torrent(
+                    AddTorrent::from_bytes(torrent),
+                    Some(AddTorrentOptions {
+                        paused: true,
+                        overwrite: true,
+                        only_files_regex: Some("ep1".to_string()),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap()
+                .into_handle()
+                .unwrap();
+            handle.wait_until_initialized().await.unwrap();
+            session.stop().await;
+        }
+        std::fs::remove_file(show.join("ep2.bin")).unwrap();
+
+        // Second launch.
+        let session = Session::new_with_opts(dir.path().to_owned(), opts())
+            .await
+            .unwrap();
+        let restored: Vec<(usize, TorrentHandle)> =
+            session.with_torrents(|iter| iter.map(|(sid, h)| (sid, h.clone())).collect());
+        assert_eq!(restored.len(), 1);
+        assert!(show.join("ep2.bin").exists(), "restore recreates the stub");
+
+        Engine::cleanup_restored_stubs(&session, &restored);
+        for _ in 0..100 {
+            if !show.join("ep2.bin").exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!show.join("ep2.bin").exists(), "unselected stub must be removed again");
+        assert_eq!(std::fs::read(show.join("ep1.bin")).unwrap(), ep1_data);
     }
 
     // Polls until the torrent has left Initializing (hash check done), then returns its stats.
