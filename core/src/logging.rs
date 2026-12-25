@@ -40,8 +40,11 @@ pub fn init() {
         use tracing_subscriber::util::SubscriberInitExt;
         use tracing_subscriber::EnvFilter;
 
-        let filter = EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| EnvFilter::new("librqbit=info,bitrufus_core=debug"));
+        // librqbit_upnp is capped at error: on routers whose UPnP replies it cannot parse
+        // it logs a warning every 30 s forever, burying everything else in the file.
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            EnvFilter::new("librqbit=info,librqbit_upnp=error,bitrufus_core=debug")
+        });
 
         // A log file we can't open must not cost us the stderr log, so the failure is
         // carried past try_init and reported through the subscriber that did install.
