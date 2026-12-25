@@ -55,7 +55,6 @@ struct EngineInner {
     // AlreadyManaged for the same torrent can detect the in-flight deletion and bail out
     // rather than inserting a fresh engine ID that will immediately become a zombie.
     deleting: HashSet<usize>,
-    next_id: u64,
 }
 
 #[derive(uniffi::Object)]
@@ -171,18 +170,10 @@ impl Engine {
             }
         }
 
-        let mut map = HashMap::with_capacity(restored.len());
-        let mut max_engine_id: u64 = 0;
-
-        for (sid, h) in restored {
-            let engine_id = sid as u64 + 1;
-            map.insert(engine_id, h);
-            if engine_id > max_engine_id {
-                max_engine_id = engine_id;
-            }
-        }
-
-        let next_counter = max_engine_id + 1;
+        let map: HashMap<u64, TorrentHandle> = restored
+            .into_iter()
+            .map(|(sid, h)| (sid as u64 + 1, h))
+            .collect();
 
         Ok(Arc::new(Self {
             session,
@@ -191,7 +182,6 @@ impl Engine {
                 handles: map,
                 add_times: HashMap::new(),
                 deleting: HashSet::new(),
-                next_id: next_counter,
             }),
             _tracker_proxy: tracker_proxy,
         }))
@@ -247,7 +237,7 @@ impl Engine {
 
         // For paused magnet-only adds, metadata (name, size) may not be resolved yet;
         // fall back to the dn= display name captured above.
-        self.register_added_handle(response, dn, None)
+        self.register_added_handle(response, dn)
     }
 
     pub async fn add_torrent_file(&self, bytes: Vec<u8>) -> Result<TorrentInfo, EngineError> {
@@ -287,7 +277,7 @@ impl Engine {
                 reason: e.to_string(),
             })?;
         // .torrent files embed the full info dict, so no fallback name is needed.
-        self.register_added_handle(response, None, None)
+        self.register_added_handle(response, None)
     }
 
     pub async fn set_file_selection(
@@ -417,8 +407,7 @@ impl Engine {
                     overwrite: true,
                     output_folder: Some(output_folder.to_string_lossy().into_owned()),
                     only_files: Some(only_files_sorted),
-                    // Keep the session ID so the engine ID (session ID + 1 after a
-                    // restart) stays stable too.
+                    // Keep the session ID, and with it the engine ID (session ID + 1).
                     preferred_id: Some(session_id),
                     trackers: Some(trackers),
                     initial_peers: (!initial_peers.is_empty()).then_some(initial_peers),
@@ -429,7 +418,7 @@ impl Engine {
             .map_err(|e| EngineError::Backend {
                 reason: format!("the torrent was removed but could not be re-added: {e:#}"),
             })?;
-        self.register_added_handle(response, name, Some(id))?;
+        self.register_added_handle(response, name)?;
 
         // The re-add recreated a 0-byte stub for every unselected file. Remove them once
         // the hash check has finished — only then is per-file progress known, which is
@@ -759,9 +748,6 @@ impl Engine {
         &self,
         response: AddTorrentResponse,
         fallback_name: Option<String>,
-        // Engine ID to keep for the handle instead of allocating a fresh one; used by
-        // reselect_files, which re-adds a torrent that must stay under its existing ID.
-        reuse_id: Option<u64>,
     ) -> Result<TorrentInfo, EngineError> {
         let h = match response {
             AddTorrentResponse::Added(_, h) | AddTorrentResponse::AlreadyManaged(_, h) => h,
@@ -792,11 +778,10 @@ impl Engine {
             let id = if let Some(id) = existing {
                 id
             } else {
-                let id = reuse_id.unwrap_or_else(|| {
-                    let id = inner.next_id;
-                    inner.next_id += 1;
-                    id
-                });
+                // Same mapping Engine::new uses for restored torrents (session ID + 1), so
+                // an ID never changes across restarts. A separate counter would drift
+                // from librqbit's own IDs, which reuse the ID of a removed newest torrent.
+                let id = h.id() as u64 + 1;
                 inner.handles.insert(id, h.clone());
                 inner.add_times.insert(id, std::time::SystemTime::now());
                 id
@@ -1004,7 +989,6 @@ mod tests {
                 handles: HashMap::new(),
                 add_times: HashMap::new(),
                 deleting: HashSet::new(),
-                next_id: 1,
             }),
             _tracker_proxy: None,
         })
@@ -1174,7 +1158,6 @@ mod tests {
                 handles: HashMap::new(),
                 add_times: HashMap::new(),
                 deleting: HashSet::new(),
-                next_id: 1,
             }),
             _tracker_proxy: None,
         });
@@ -1266,7 +1249,6 @@ mod tests {
                 handles: HashMap::new(),
                 add_times: HashMap::new(),
                 deleting: HashSet::new(),
-                next_id: 1,
             }),
             _tracker_proxy: None,
         });
@@ -1406,7 +1388,6 @@ mod tests {
                 handles: HashMap::new(),
                 add_times: HashMap::new(),
                 deleting: HashSet::new(),
-                next_id: 1,
             }),
             _tracker_proxy: None,
         });
@@ -1636,7 +1617,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let info = engine.register_added_handle(response, None, None).unwrap();
+        let info = engine.register_added_handle(response, None).unwrap();
         let files = engine.torrent_files(info.id).unwrap();
         let idx = |name: &str| files.iter().find(|f| f.path.ends_with(name)).unwrap().index;
         let (i1, i2) = (idx("ep1.bin"), idx("ep2.bin"));
@@ -1720,7 +1701,6 @@ mod tests {
                 handles: HashMap::new(),
                 add_times: HashMap::new(),
                 deleting: HashSet::new(),
-                next_id: 1,
             }),
             _tracker_proxy: None,
         });
@@ -1806,7 +1786,6 @@ mod tests {
                 handles: HashMap::new(),
                 add_times: HashMap::new(),
                 deleting: HashSet::new(),
-                next_id: 1,
             }),
             _tracker_proxy: None,
         });
