@@ -3,6 +3,9 @@ import Foundation
 struct TorrentMeta: Codable {
     var displayName: String
     var addedAt: Date
+    // True while the torrent is added but its files have not been chosen yet, so the
+    // "choose files" row survives a relaunch. Absent (nil) in entries of started torrents.
+    var needsFileSelection: Bool?
 }
 
 private struct StoreData: Codable {

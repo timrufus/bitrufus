@@ -23,12 +23,6 @@ type TorrentHandle = Arc<ManagedTorrent>;
 // elapsed time plus a "try the .torrent file" hint.
 const MAGNET_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-// Upper bound on how long set_file_selection waits for a freshly-added torrent to finish
-// librqbit's Initializing phase (file integrity check / allocation) before applying the
-// file selection. update_only_files bails with "can't update initializing torrent" if
-// called during that window.
-const INIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
 // How long spawn_stub_cleanup waits for a torrent's hash check before giving up on
 // removing the stubs of unselected files (cosmetic cleanup only).
 const RECHECK_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -311,7 +305,7 @@ impl Engine {
         // paused add is monotonic (Initializing -> Paused, never back) — before applying
         // the selection. Without this, clicking Download right after add races the init
         // and silently leaves the torrent unselected and paused.
-        self.wait_until_left_initializing(&handle).await?;
+        self.wait_until_left_initializing(&handle).await;
 
         self.session
             .update_only_files(&handle, &only_files)
@@ -552,7 +546,7 @@ impl Engine {
         let output_folder = Self::output_folder(&self.session, &handle);
         // Per-file progress (what tells a stub from real data) is known only after the
         // initial hash check.
-        self.wait_until_left_initializing(&handle).await?;
+        self.wait_until_left_initializing(&handle).await;
         let candidates = match &output_folder {
             Some(folder) => Self::stub_candidates(folder, &handle, &HashSet::new()),
             None => Vec::new(),
@@ -786,25 +780,15 @@ impl Engine {
         })
     }
 
-    // Waits for a freshly-added torrent to leave the Initializing state (librqbit's
-    // file-integrity-check / allocation phase) before file selection is applied. For a
-    // paused add the transition is monotonic (Initializing -> Paused, never back), so once
-    // the state is anything other than Initializing it is safe to call update_only_files.
-    // Bounded so a torrent stuck initializing surfaces an error instead of hanging the UI.
-    async fn wait_until_left_initializing(
-        &self,
-        handle: &TorrentHandle,
-    ) -> Result<(), EngineError> {
-        let start = std::time::Instant::now();
-        loop {
-            if !matches!(handle.stats().state, TorrentStatsState::Initializing) {
-                return Ok(());
-            }
-            if start.elapsed() >= INIT_WAIT_TIMEOUT {
-                return Err(EngineError::Backend {
-                    reason: "torrent is still initializing after 30s".to_string(),
-                });
-            }
+    // Waits for a torrent to leave the Initializing state (librqbit's file-integrity-check
+    // phase) before file selection is applied. For a paused add the transition is
+    // monotonic (Initializing -> Paused, never back), so once the state is anything other
+    // than Initializing it is safe to call update_only_files. Deliberately unbounded:
+    // re-adding a large, partly downloaded torrent hash-checks for minutes, and a timeout
+    // here failed the selection. The wait always ends — the check finishes, errors out
+    // (state Error), or the torrent is removed (state no longer Initializing).
+    async fn wait_until_left_initializing(&self, handle: &TorrentHandle) {
+        while matches!(handle.stats().state, TorrentStatsState::Initializing) {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         }
     }
@@ -1899,7 +1883,7 @@ mod tests {
             .get(&info.id)
             .unwrap()
             .clone();
-        engine.wait_until_left_initializing(&handle).await.ok();
+        engine.wait_until_left_initializing(&handle).await;
         // minimal_torrent_bytes names the single file "test.txt" with length 1024.
         std::fs::metadata(dir.path().join("test.txt"))
             .map(|m| m.len())

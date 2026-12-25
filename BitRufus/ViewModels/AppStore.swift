@@ -129,7 +129,9 @@ final class AppStore: ObservableObject {
                 let name = info.name.isEmpty
                     ? (torrentStore.lookup(id: info.id)?.displayName ?? "")
                     : info.name
-                return TorrentVM(info: TorrentInfo(id: info.id, name: name, totalBytes: info.totalBytes))
+                let vm = TorrentVM(info: TorrentInfo(id: info.id, name: name, totalBytes: info.totalBytes))
+                vm.needsFileSelection = torrentStore.lookup(id: info.id)?.needsFileSelection ?? false
+                return vm
             }
             torrentStore.dropOrphans(keeping: Set(torrents.map { $0.id }))
             // Restored torrents whose metadata hasn't resolved yet (no size) need the same
@@ -197,7 +199,7 @@ final class AppStore: ObservableObject {
                 let vm = TorrentVM(info: info)
                 vm.needsFileSelection = true
                 torrents.append(vm)
-                torrentStore.record(id: vm.id, meta: TorrentMeta(displayName: vm.info.name, addedAt: Date()))
+                torrentStore.record(id: vm.id, meta: TorrentMeta(displayName: vm.info.name, addedAt: Date(), needsFileSelection: true))
                 autoPresentSelectionFor = vm.id
                 return
             } catch {
@@ -226,7 +228,7 @@ final class AppStore: ObservableObject {
         let vm = TorrentVM(info: info)
         vm.needsFileSelection = true
         torrents.append(vm)
-        torrentStore.record(id: vm.id, meta: TorrentMeta(displayName: vm.info.name, addedAt: Date()))
+        torrentStore.record(id: vm.id, meta: TorrentMeta(displayName: vm.info.name, addedAt: Date(), needsFileSelection: true))
         return vm
     }
 
@@ -247,11 +249,24 @@ final class AppStore: ObservableObject {
     }
 
     // Applies the chosen files and starts a torrent that was awaiting file selection.
+    // The engine call waits for the torrent's initial hash check, which takes minutes
+    // when a large torrent is re-added over existing data — so the row leaves the
+    // "choose files" state right away and shows the check's progress meanwhile.
     func applyFileSelection(id: UInt64, selectedIndexes: [UInt32]) async throws {
         guard let engine else { throw EngineError.Backend(reason: "engine not initialized") }
-        try await engine.setFileSelection(id: id, selectedIndexes: selectedIndexes)
-        try await engine.resume(id: id)
-        torrents.first(where: { $0.id == id })?.needsFileSelection = false
+        let vm = torrents.first(where: { $0.id == id })
+        vm?.needsFileSelection = false
+        do {
+            try await engine.setFileSelection(id: id, selectedIndexes: selectedIndexes)
+            try await engine.resume(id: id)
+        } catch {
+            vm?.needsFileSelection = true
+            throw error
+        }
+        if var meta = torrentStore.lookup(id: id) {
+            meta.needsFileSelection = nil
+            torrentStore.record(id: id, meta: meta)
+        }
     }
 
     // Changes which files an already-started torrent downloads (e.g. the next episode).
@@ -326,8 +341,9 @@ final class AppStore: ObservableObject {
                 if info.totalBytes > 0 {
                     vm.refreshInfo(info)
                     // Persist the resolved display name so it survives future restarts.
-                    let addedAt = torrentStore.lookup(id: id)?.addedAt ?? Date()
-                    torrentStore.record(id: id, meta: TorrentMeta(displayName: vm.info.name, addedAt: addedAt))
+                    var meta = torrentStore.lookup(id: id) ?? TorrentMeta(displayName: "", addedAt: Date())
+                    meta.displayName = vm.info.name
+                    torrentStore.record(id: id, meta: meta)
                     return
                 }
             }
