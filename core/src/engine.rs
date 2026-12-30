@@ -752,9 +752,12 @@ fn stats_from_handle(id: u64, handle: &TorrentHandle) -> TorrentStats {
                 .enumerate()
                 .filter(|(_, fi)| !fi.attrs.padding);
             let (mut total, mut selected) = (0u32, 0u32);
-            for (idx, _) in real {
+            for (idx, fi) in real {
                 total += 1;
-                if only_files.as_ref().is_none_or(|sel| sel.contains(&idx)) {
+                // A file that is already complete on disk counts too, even when it was
+                // later unticked: to the user it is one of the files they have.
+                let complete = fi.len > 0 && rq.file_progress.get(idx) == Some(&fi.len);
+                if complete || only_files.as_ref().is_none_or(|sel| sel.contains(&idx)) {
                     selected += 1;
                 }
             }

@@ -15,7 +15,11 @@ struct FileSelectionSheet: View {
         self.freeBytes = freeBytes
         self.onConfirm = onConfirm
         self.onCancel = onCancel
-        _selectedIndexes = State(initialValue: Set(files.filter(\.selected).map(\.index)))
+        // Files already complete on disk start ticked even if they were unticked earlier:
+        // otherwise a finished episode looks like one the app has lost track of.
+        _selectedIndexes = State(initialValue: Set(files.filter {
+            $0.selected || ($0.sizeBytes > 0 && $0.downloadedBytes >= $0.sizeBytes)
+        }.map(\.index)))
     }
 
     // Bytes still to fetch for the current selection (already-downloaded data excluded).
