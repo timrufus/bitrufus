@@ -241,6 +241,7 @@ version = "1.6.0"
 dependencies = [
  "anyhow",
  "directories",
+ "libc",
  "librqbit",
  "reqwest",
  "tempfile",

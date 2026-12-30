@@ -72,6 +72,7 @@ impl Engine {
     #[uniffi::constructor]
     pub async fn new(download_dir: String) -> Result<Arc<Self>, EngineError> {
         crate::logging::init();
+        raise_open_file_limit();
 
         let persistence_folder = ProjectDirs::from("com", "BitRufus", "BitRufus")
             .ok_or_else(|| EngineError::Io {
@@ -676,6 +677,31 @@ impl Engine {
             Err(e) => tracing::warn!(id, error = ?e, "torrent_files failed"),
         }
         result
+    }
+}
+
+// librqbit keeps a descriptor open for every file of every torrent, and macOS starts GUI
+// apps with a soft limit of 256 — one torrent with a few hundred files is enough to make
+// session restore fail with "Too many open files". Raise the soft limit as far as the
+// hard limit allows (macOS rejects anything above OPEN_MAX = 10240).
+fn raise_open_file_limit() {
+    const WANTED: libc::rlim_t = 10240;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: plain syscalls on a valid, initialized struct.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 || limit.rlim_cur >= WANTED {
+            return;
+        }
+        let before = limit.rlim_cur;
+        limit.rlim_cur = WANTED.min(limit.rlim_max);
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &limit) == 0 {
+            tracing::info!(before, now = limit.rlim_cur, "raised open-file limit");
+        } else {
+            tracing::warn!(before, "could not raise the open-file limit");
+        }
     }
 }
 
