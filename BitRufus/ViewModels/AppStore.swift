@@ -300,6 +300,19 @@ final class AppStore: ObservableObject {
         return (try? engine?.torrentFiles(id: id)) ?? []
     }
 
+    // Free space on the volume a torrent downloads to. Uses the torrent's own folder
+    // (it may predate a download-folder change), walking up to the nearest existing
+    // directory since the folder itself may not have been created yet.
+    func freeSpace(forTorrent id: UInt64) -> Int64? {
+        let path = (try? engine?.torrentFolder(id: id)) ?? downloadDirectory.path
+        var url = URL(fileURLWithPath: path)
+        while !FileManager.default.fileExists(atPath: url.path), url.path != "/" {
+            url.deleteLastPathComponent()
+        }
+        let attrs = try? FileManager.default.attributesOfFileSystem(forPath: url.path)
+        return (attrs?[.systemFreeSize] as? NSNumber)?.int64Value
+    }
+
     // Polls until torrent_files returns a non-empty list (metadata resolved) or 30 s timeout.
     // Magnet-only adds have no file metadata until DHT/trackers respond; calling torrentFiles
     // immediately after addMagnet always returns empty.

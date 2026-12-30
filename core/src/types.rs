@@ -4,6 +4,9 @@ pub struct FileInfo {
     pub path: String,
     pub size_bytes: u64,
     pub selected: bool,
+    // Verified bytes of this file already on disk; 0 while the torrent is still being
+    // hash-checked (per-file progress is unknown until the check completes).
+    pub downloaded_bytes: u64,
 }
 
 #[derive(uniffi::Record, Clone, Debug)]
@@ -44,6 +47,10 @@ pub struct TorrentStats {
     pub download_speed_bps: u64,
     pub upload_speed_bps: u64,
     pub peer_count: u32,
+    // Number of real (non-padding) files in the torrent and how many of them are
+    // selected for download; both 0 until metadata resolves.
+    pub file_count: u32,
+    pub selected_file_count: u32,
     // librqbit's error string when state == Error (e.g. a storage failure); None otherwise.
     // Surfaced in the torrent row so an errored torrent explains itself instead of
     // silently sitting at 0 B/s.

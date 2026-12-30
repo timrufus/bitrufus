@@ -623,6 +623,22 @@ impl Engine {
         })
     }
 
+    // The folder this torrent's files live in (see output_folder): may differ from the
+    // current download folder for torrents added before the folder was changed.
+    pub fn torrent_folder(&self, id: u64) -> Result<String, EngineError> {
+        let handle = {
+            let inner = self.inner.lock().expect("inner lock poisoned");
+            inner
+                .handles
+                .get(&id)
+                .cloned()
+                .ok_or(EngineError::NotFound { id })?
+        };
+        Self::output_folder(&self.session, &handle)
+            .map(|p| p.to_string_lossy().into_owned())
+            .ok_or(EngineError::NotFound { id })
+    }
+
     pub fn torrent_files(&self, id: u64) -> Result<Vec<FileInfo>, EngineError> {
         let handle = {
             let inner = self.inner.lock().expect("inner lock poisoned");
@@ -634,6 +650,7 @@ impl Engine {
         };
 
         let only_files = handle.only_files();
+        let file_progress = handle.stats().file_progress;
 
         let result = handle
             .with_metadata(|metadata| {
@@ -647,6 +664,7 @@ impl Engine {
                         path: fi.relative_filename.to_string_lossy().into_owned(),
                         size_bytes: fi.len,
                         selected: only_files.as_ref().is_none_or(|sel| sel.contains(&idx)),
+                        downloaded_bytes: file_progress.get(idx).copied().unwrap_or(0),
                     })
                     .collect::<Vec<_>>()
             })
@@ -698,9 +716,30 @@ fn stats_from_handle(id: u64, handle: &TorrentHandle) -> TorrentStats {
             (dl, ul, peers)
         })
         .unwrap_or((0, 0, 0));
+    let only_files: Option<HashSet<usize>> =
+        handle.only_files().map(|v| v.into_iter().collect());
+    let (file_count, selected_file_count) = handle
+        .with_metadata(|meta| {
+            let real = meta
+                .file_infos
+                .iter()
+                .enumerate()
+                .filter(|(_, fi)| !fi.attrs.padding);
+            let (mut total, mut selected) = (0u32, 0u32);
+            for (idx, _) in real {
+                total += 1;
+                if only_files.as_ref().is_none_or(|sel| sel.contains(&idx)) {
+                    selected += 1;
+                }
+            }
+            (total, selected)
+        })
+        .unwrap_or((0, 0));
     TorrentStats {
         id,
         state,
+        file_count,
+        selected_file_count,
         downloaded_bytes: rq.progress_bytes,
         total_bytes: rq.total_bytes,
         download_speed_bps,
@@ -1617,7 +1656,16 @@ mod tests {
             session_id,
             "librqbit session id must be preserved"
         );
-        assert!(engine.torrent_files(info.id).unwrap().iter().all(|f| f.selected));
+        let files = engine.torrent_files(info.id).unwrap();
+        assert!(files.iter().all(|f| f.selected));
+        let downloaded = |i: u32| files.iter().find(|f| f.index == i).unwrap().downloaded_bytes;
+        assert_eq!(downloaded(i1), ep1_data.len() as u64, "ep1 reported as downloaded");
+        assert_eq!(downloaded(i2), 0);
+        assert_eq!((stats.file_count, stats.selected_file_count), (2, 2));
+        assert_eq!(
+            std::path::PathBuf::from(engine.torrent_folder(info.id).unwrap()),
+            dl.path().join("show")
+        );
         assert!(ep2.exists(), "ep2 must exist on disk again so its data has somewhere to land");
 
         // Then drop episode 1 from the selection: its downloaded file must not be deleted

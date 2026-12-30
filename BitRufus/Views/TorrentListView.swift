@@ -5,6 +5,8 @@ import UniformTypeIdentifiers
 struct FileSelectionItem: Identifiable {
     let vm: TorrentVM
     let files: [FileInfo]
+    // Free space on the volume the torrent downloads to; nil if it can't be determined.
+    let freeBytes: Int64?
     var id: UInt64 { vm.id }
 }
 
@@ -45,14 +47,6 @@ struct TorrentListView: View {
             } message: {
                 Text(actionError ?? "")
             }
-            .toolbarBackground(
-                LinearGradient(
-                    colors: [Color.blue.opacity(0.18), Color.indigo.opacity(0.22)],
-                    startPoint: .leading,
-                    endPoint: .trailing
-                ),
-                for: .windowToolbar
-            )
             .frame(minWidth: 500, minHeight: 300)
     }
 
@@ -114,6 +108,7 @@ struct TorrentListView: View {
                 FileSelectionSheet(
                     vm: item.vm,
                     files: item.files,
+                    freeBytes: item.freeBytes,
                     onConfirm: { selectedIndexes in
                         let id = item.vm.id
                         fileSelectionItem = nil
@@ -179,7 +174,11 @@ struct TorrentListView: View {
             if files.isEmpty {
                 actionError = "Could not read the file list for this torrent."
             } else {
-                fileSelectionItem = FileSelectionItem(vm: vm, files: files)
+                fileSelectionItem = FileSelectionItem(
+                    vm: vm,
+                    files: files,
+                    freeBytes: store.freeSpace(forTorrent: vm.id)
+                )
             }
         }
     }
@@ -479,6 +478,7 @@ struct TorrentRow: View {
                     .lineLimit(1)
                 HStack(spacing: 8) {
                     subtitleView
+                    filesButton
                     Spacer()
                     ProgressView(value: progress, total: 1.0)
                         .frame(width: 120)
@@ -583,10 +583,34 @@ struct TorrentRow: View {
                     .truncationMode(.tail)
                     .help(stats.errorMessage ?? "Error")
             case .initializing:
-                sizeText
+                // librqbit reports the bytes hash-checked so far as progress here.
+                if stats.totalBytes > 0 {
+                    let percent = Int(min(1.0, Double(stats.downloadedBytes) / Double(stats.totalBytes)) * 100)
+                    Text("Checking files… \(percent)%")
+                        .foregroundStyle(.secondary)
+                        .font(.caption)
+                } else {
+                    sizeText
+                }
             }
         } else {
             sizeText
+        }
+    }
+
+    // "2 of 10 files" for a multi-file torrent; clicking it opens the file selection, so
+    // picking up the next episode doesn't require knowing about the context menu.
+    @ViewBuilder
+    private var filesButton: some View {
+        if let stats = vm.stats, stats.fileCount > 1 {
+            Button(action: onChooseFiles) {
+                Text(stats.selectedFileCount < stats.fileCount
+                    ? "\(stats.selectedFileCount) of \(stats.fileCount) files"
+                    : "\(stats.fileCount) files")
+                    .font(.caption)
+            }
+            .buttonStyle(.link)
+            .help("Choose which files to download")
         }
     }
 
