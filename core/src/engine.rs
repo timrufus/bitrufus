@@ -640,6 +640,26 @@ impl Engine {
             .ok_or(EngineError::NotFound { id })
     }
 
+    // A magnet link for sharing: info hash and display name only. Tracker URLs are left
+    // out on purpose — the ones from a .torrent file can carry the user's private passkey.
+    pub fn magnet_link(&self, id: u64) -> Result<String, EngineError> {
+        let handle = {
+            let inner = self.inner.lock().expect("inner lock poisoned");
+            inner
+                .handles
+                .get(&id)
+                .cloned()
+                .ok_or(EngineError::NotFound { id })?
+        };
+        let mut link = format!("magnet:?xt=urn:btih:{}", handle.info_hash().as_string());
+        if let Some(name) = handle.name().filter(|n| !n.is_empty()) {
+            let encoded: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+            link.push_str("&dn=");
+            link.push_str(&encoded);
+        }
+        Ok(link)
+    }
+
     pub fn torrent_files(&self, id: u64) -> Result<Vec<FileInfo>, EngineError> {
         let handle = {
             let inner = self.inner.lock().expect("inner lock poisoned");
@@ -1630,6 +1650,24 @@ mod tests {
 
     // The "download episode 1 now, episode 2 later" flow, offline: episode 1 is already
     // on disk, episode 2 has no data and no peers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn magnet_link_has_hash_and_name_but_no_trackers() {
+        let (torrent_bytes, _) = show_torrent().await;
+        let tmp = TempDir::new().unwrap();
+        let engine = Engine::new(tmp.path().to_string_lossy().into_owned())
+            .await
+            .unwrap();
+        let info = engine.add_torrent_file(torrent_bytes).await.unwrap();
+        let link = engine.magnet_link(info.id).unwrap();
+        assert!(link.starts_with("magnet:?xt=urn:btih:"), "{link}");
+        assert!(link.contains("&dn="), "{link}");
+        assert!(!link.contains("&tr="), "{link}");
+        assert_eq!(
+            librqbit::Magnet::parse(&link).unwrap().as_id20().unwrap(),
+            engine.inner.lock().unwrap().handles[&info.id].info_hash()
+        );
+    }
+
     #[tokio::test]
     async fn reselect_files_keeps_id_and_downloaded_data() {
         const PIECE: usize = 16384;

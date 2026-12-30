@@ -407,6 +407,11 @@ struct TorrentRow: View {
 
     @State private var showRemoveDialog = false
     @State private var rowError: String?
+    @State private var filesHovered = false
+
+    private var hasMultipleFiles: Bool {
+        (vm.stats?.fileCount ?? 0) > 1
+    }
 
     private var canResume: Bool {
         let state = vm.stats?.state
@@ -419,10 +424,21 @@ struct TorrentRow: View {
     }
 
     private func showInFinder() {
-        let base = store.downloadDirectory
-        let named = base.appendingPathComponent(vm.info.name)
-        let target = FileManager.default.fileExists(atPath: named.path) ? named : base
+        let target = store.locationOnDisk(forTorrent: vm.id, name: vm.info.name)
         NSWorkspace.shared.activateFileViewerSelecting([target])
+    }
+
+    private func copyMagnetLink() {
+        guard let link = store.magnetLink(id: vm.id) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(link, forType: .string)
+    }
+
+    private func removeFromList() {
+        Task {
+            do { try await store.remove(id: vm.id, deleteFiles: false) }
+            catch { print("[BitRufus] remove error: \(error)"); rowError = engineErrorMessage(error) }
+        }
     }
 
 
@@ -486,62 +502,55 @@ struct TorrentRow: View {
             }
         }
         .padding(.vertical, 8)
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            if hasMultipleFiles { onChooseFiles() }
+        }
+        // Order follows the macOS convention: the state toggle first, everyday actions in
+        // the middle, removal last behind a divider. Plain text items, no icons; an
+        // ellipsis only where a further question follows.
         .contextMenu {
             if canResume {
-                Button {
+                Button("Resume") {
                     Task {
                         do { try await store.resume(id: vm.id) }
                         catch { print("[BitRufus] resume error: \(error)"); rowError = engineErrorMessage(error) }
                     }
-                } label: {
-                    Label("Resume", systemImage: "play.fill")
                 }
                 Divider()
             } else if canPause {
-                Button {
+                Button("Pause") {
                     Task {
                         do { try await store.pause(id: vm.id) }
                         catch { print("[BitRufus] pause error: \(error)"); rowError = engineErrorMessage(error) }
                     }
-                } label: {
-                    Label("Pause", systemImage: "pause.fill")
                 }
                 Divider()
             }
-            Button {
-                showInFinder()
-            } label: {
-                Label("Show in Finder", systemImage: "folder")
-            }
-            Button(action: onChooseFiles) {
-                Label("Choose Files…", systemImage: "checklist")
-            }
-            .disabled(vm.info.totalBytes == 0)
+            Button("Choose Files…", action: onChooseFiles)
+                .disabled(!hasMultipleFiles)
+            Button("Show in Finder") { showInFinder() }
+            Button("Copy Magnet Link") { copyMagnetLink() }
             Divider()
-            Button(role: .destructive) {
+            Button("Remove from List") { removeFromList() }
+            Button("Remove and Delete Files…", role: .destructive) {
                 showRemoveDialog = true
-            } label: {
-                Label("Delete…", systemImage: "trash")
             }
         }
         .confirmationDialog(
-            vm.info.name.isEmpty ? "Delete torrent?" : vm.info.name,
+            "Remove “\(vm.info.name.isEmpty ? "this torrent" : vm.info.name)” and delete its files?",
             isPresented: $showRemoveDialog,
             titleVisibility: .visible
         ) {
-            Button("Delete Task", role: .destructive) {
-                Task {
-                    do { try await store.remove(id: vm.id, deleteFiles: false) }
-                    catch { print("[BitRufus] remove error: \(error)"); rowError = engineErrorMessage(error) }
-                }
-            }
-            Button("Delete with Files", role: .destructive) {
+            Button("Delete Files", role: .destructive) {
                 Task {
                     do { try await store.remove(id: vm.id, deleteFiles: true) }
                     catch { print("[BitRufus] remove error: \(error)"); rowError = engineErrorMessage(error) }
                 }
             }
             Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The downloaded files will be deleted from disk. This cannot be undone.")
         }
         .alert("Error", isPresented: Binding(
             get: { rowError != nil },
@@ -598,18 +607,28 @@ struct TorrentRow: View {
         }
     }
 
-    // "2 of 10 files" for a multi-file torrent; clicking it opens the file selection, so
-    // picking up the next episode doesn't require knowing about the context menu.
+    // "2 of 10 files" for a multi-file torrent; clicking it (or double-clicking the row)
+    // opens the file selection, so picking up the next episode doesn't require knowing
+    // about the context menu. Styled as quiet secondary text that lights up on hover.
     @ViewBuilder
     private var filesButton: some View {
         if let stats = vm.stats, stats.fileCount > 1 {
             Button(action: onChooseFiles) {
-                Text(stats.selectedFileCount < stats.fileCount
-                    ? "\(stats.selectedFileCount) of \(stats.fileCount) files"
-                    : "\(stats.fileCount) files")
-                    .font(.caption)
+                HStack(spacing: 3) {
+                    Image(systemName: "doc.on.doc")
+                    Text(stats.selectedFileCount < stats.fileCount
+                        ? "\(stats.selectedFileCount) of \(stats.fileCount) files"
+                        : "\(stats.fileCount) files")
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8, weight: .semibold))
+                        .opacity(filesHovered ? 1 : 0)
+                }
+                .font(.caption)
+                .foregroundStyle(filesHovered ? .primary : .secondary)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.link)
+            .buttonStyle(.plain)
+            .onHover { filesHovered = $0 }
             .help("Choose which files to download")
         }
     }

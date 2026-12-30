@@ -313,6 +313,20 @@ final class AppStore: ObservableObject {
         return (attrs?[.systemFreeSize] as? NSNumber)?.int64Value
     }
 
+    // Where a torrent's data lives on disk: its own folder (which may predate a
+    // download-folder change) plus its name. Falls back to the folder when nothing by
+    // that name exists yet.
+    func locationOnDisk(forTorrent id: UInt64, name: String) -> URL {
+        let folder = (try? engine?.torrentFolder(id: id)).map { URL(fileURLWithPath: $0) }
+            ?? downloadDirectory
+        let named = folder.appendingPathComponent(name)
+        return !name.isEmpty && FileManager.default.fileExists(atPath: named.path) ? named : folder
+    }
+
+    func magnetLink(id: UInt64) -> String? {
+        try? engine?.magnetLink(id: id)
+    }
+
     // Polls until torrent_files returns a non-empty list (metadata resolved) or 30 s timeout.
     // Magnet-only adds have no file metadata until DHT/trackers respond; calling torrentFiles
     // immediately after addMagnet always returns empty.
